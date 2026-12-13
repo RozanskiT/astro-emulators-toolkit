@@ -898,6 +898,15 @@ the physical log10 bounds. The decoder then predicts log10 intensity at the
 knots, interpolates **physical intensity** in float32, and returns scaled log10 intensity
 in the canonical output leaf.
 
+For a wavelength grid that stays the same across calls, such as the observed
+pixels of a spectrum, `make_fixed_grid_apply(emu, wavelengths)` from
+`astro_emulators_toolkit.experimental.models.spectral_basis_mlp` freezes the
+mapping onto those queries. It takes canonical `parameters` rows, returns the same
+values as the canonical call with the grid shared by every row, and precomputes
+the interpolation, so each call evaluates only the bracketing knots instead of
+the whole native grid. Wavelengths that change per row or between calls, such as
+a fitted Doppler shift, still need the canonical call.
+
 The [flux training example](examples/experimental/08_train_wavelength_explicit_flux.py) accepts
 `--model spectral_basis_mlp` and exports and reloads a portable bundle. Bundles
 using this experimental family require toolkit 0.2.3 or newer.

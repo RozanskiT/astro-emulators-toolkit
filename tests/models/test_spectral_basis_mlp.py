@@ -15,6 +15,7 @@ from astro_emulators_toolkit.data import TreeArrayDataset
 from astro_emulators_toolkit.experimental.models.spectral_basis_mlp import (
     SpectralBasisMLP,
     SpectralBasisMLPConfig,
+    make_fixed_grid_apply,
     make_native_apply,
 )
 from astro_emulators_toolkit.presets import (
@@ -168,3 +169,55 @@ def test_reject_unknown_model_settings(key):
         SpectralBasisMLPConfig.from_dict(
             {"grid_segments": [[0, 1, 128]], key: "custom"}
         )
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("log10_bounds", [None, [-2.0, 3.0]])
+def test_fixed_grid_apply_matches_canonical_call(channels, log10_bounds):
+    preset = transformer_payne_flux if channels == 1 else transformer_payne_intensity
+    cfg = preset(profile="smoke")
+    params = {
+        "grid_segments": [[1.0, 2.0, 64], [2.5, 3.0, 32]],
+        "rank": 8,
+        "channels": channels,
+        "hidden_sizes": [16],
+    }
+    if log10_bounds is not None:
+        params["log10_bounds"] = log10_bounds
+    cfg = replace(
+        cfg,
+        model=replace(
+            cfg.model, name=FAMILY, params=params, init_hints={"parameter_dim": 3}
+        ),
+    )
+    emu = Emulator.from_config(cfg)
+    core = nnx.merge(emu.graphdef, emu.params, emu.model_state).core_model
+    # In-segment, knot, segment-end, gap and out-of-range queries.
+    q = jnp.array([1.0, 1.31, 2.0, 2.2, 2.5, 2.77, 3.0, 0.5, 3.1], dtype=jnp.float64)
+    labels = jnp.asarray(
+        np.random.default_rng(3).uniform(-1, 1, size=(4, 3)), dtype=jnp.float32
+    )
+    expected = np.asarray(core((labels, q)))
+    apply = make_fixed_grid_apply(emu, q)
+    for fn in (apply, jax.jit(apply)):
+        y = np.asarray(fn(labels))
+        assert y.shape == expected.shape
+        np.testing.assert_allclose(y, expected, rtol=2e-5, atol=2e-6, equal_nan=True)
+    assert np.isnan(y[:, [3, 7, 8]]).all() and np.isfinite(y[:, :3]).all()
+    g = jax.grad(lambda x: jnp.nansum(apply(x)))(labels)
+    assert np.isfinite(g).all() and np.any(g != 0)
+
+
+def test_fixed_grid_apply_rejects_per_row_wavelengths():
+    preset = transformer_payne_flux(profile="smoke")
+    cfg = replace(
+        preset,
+        model=replace(
+            preset.model,
+            name=FAMILY,
+            params={"grid_segments": [[0.0, 1.0, 16]], "rank": 2},
+            init_hints={"parameter_dim": 3},
+        ),
+    )
+    with pytest.raises(ValueError, match="queries"):
+        make_fixed_grid_apply(Emulator.from_config(cfg), np.zeros((2, 4)))
