@@ -4,6 +4,10 @@ All notable user-facing changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Experimental `make_fixed_grid_apply(emu, wavelengths)` for `experimental/spectral_basis_mlp`: a frozen callable on one fixed set of query wavelengths that precomputes the interpolation and decodes only the bracketing knots. Results match the canonical call; on CPU it was 1.1-120x faster than decoding the full native grid, depending on grid size, query count and batch. Saved bundles are unchanged.
+
 ## [0.2.3] - 2026-11-19
 
 ### Added

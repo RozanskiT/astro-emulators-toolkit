@@ -122,16 +122,7 @@ def _interpolate(native, wavelengths, segments):
     w = jnp.asarray(wavelengths, dtype=jnp.float64)
     if w.ndim != 1 and (w.ndim != 2 or w.shape[0] != len(native)):
         raise ValueError("queries must have shape (queries,) or (batch, queries)")
-    starts = jnp.asarray([s[0] for s in segments], dtype=jnp.float64)
-    ends = jnp.asarray([s[1] for s in segments], dtype=jnp.float64)
-    lengths = jnp.asarray([s[2] for s in segments], dtype=jnp.int32)
-    chip = jnp.searchsorted(ends[:-1], w, side="left", method="compare_all")
-    lo = starts[chip]
-    valid = (w >= lo) & (w <= ends[chip])
-    u = (jnp.where(valid, w, lo) - lo) * ((lengths - 1) / (ends - starts))[chip]
-    left = jnp.clip(jnp.floor(u).astype(jnp.int32), 0, lengths[chip] - 2)
-    index = (jnp.cumsum(lengths) - lengths)[chip] + left
-    f = (u - left).astype(jnp.float32)
+    index, f, valid = _query_weights(w, segments)
     if w.ndim == 1:
         a, b = native[:, index], native[:, index + 1]
     else:
@@ -142,6 +133,21 @@ def _interpolate(native, wavelengths, segments):
     return jnp.where(valid, (1 - f) * a + f * b, jnp.nan)
 
 
+def _query_weights(w, segments):
+    """Left knot index, float32 weight of the right knot, and in-segment mask."""
+    starts = jnp.asarray([s[0] for s in segments], dtype=jnp.float64)
+    ends = jnp.asarray([s[1] for s in segments], dtype=jnp.float64)
+    lengths = jnp.asarray([s[2] for s in segments], dtype=jnp.int32)
+    chip = jnp.searchsorted(ends[:-1], w, side="left", method="compare_all")
+    lo = starts[chip]
+    valid = (w >= lo) & (w <= ends[chip])
+    u = (jnp.where(valid, w, lo) - lo) * ((lengths - 1) / (ends - starts))[chip]
+    left = jnp.clip(jnp.floor(u).astype(jnp.int32), 0, lengths[chip] - 2)
+    index = (jnp.cumsum(lengths) - lengths)[chip] + left
+    f = (u - left).astype(jnp.float32)
+    return index, f, valid
+
+
 def make_native_apply(emu, *, linear_intensity=False):
     """Freeze the native-grid mapping for an enclosing JAX calculation.
 
@@ -149,15 +155,74 @@ def make_native_apply(emu, *, linear_intensity=False):
     segment order, with the same output convention as the canonical leaf.
     Set linear_intensity=True to exponentiate a log-intensity decoder directly.
     """
-    if emu.cfg.model.name != "experimental/spectral_basis_mlp" or emu.graphdef is None:
-        raise ValueError(
-            "Load or initialize an experimental/spectral_basis_mlp emulator first"
-        )
-    state = nnx.merge_state(emu.params, emu.model_state)
-    native = nnx.call((emu.graphdef, state)).core_model.predict_native
+    native = _bound_core(emu).predict_native
 
     def apply(labels):
         value, _ = native(labels, linear_intensity=linear_intensity)
         return value
 
     return apply
+
+
+def make_fixed_grid_apply(emu, wavelengths):
+    """Freeze the mapping onto one fixed set of query wavelengths.
+
+    Accepts canonical labels (batch, parameter_dim) and returns
+    (batch, queries[, channels]) in the canonical leaf convention: the same
+    values as the model's own call with these wavelengths shared by every row,
+    including NaN outside the segments.
+
+    The interpolation weights and the two bracketing basis columns per query
+    are computed once here, so a call costs the coefficient MLP plus a
+    rank x queries product (two with log10_bounds) instead of decoding all
+    native knots. Use it when the queries do not change between calls, such as
+    the observed grid of a spectrum. Per-row or fitted wavelengths, for example
+    a Doppler shift inside a retrieval, need the canonical call instead.
+    Weights are frozen at the time of the call, like make_native_apply.
+    """
+    w = jnp.asarray(wavelengths, dtype=jnp.float64)
+    if w.ndim != 1:
+        raise ValueError("wavelengths must have shape (queries,)")
+    _check(emu)
+    state = nnx.merge_state(emu.params, emu.model_state)
+    core = nnx.merge(emu.graphdef, state).core_model
+    cfg, channels = core.config, core.config.channels
+    index, f, valid = _query_weights(w, cfg.grid_segments)
+    basis = core.basis[...].reshape(cfg.rank, core.knots, channels)
+    mean = core.mean[...].reshape(core.knots, channels)
+    left, right = basis[:, index], basis[:, index + 1]
+    mean_left, mean_right = mean[index], mean[index + 1]
+    f, valid = f[:, None], valid[:, None]
+    bounds = cfg.log10_bounds
+    if bounds is None:
+        weights = (1 - f) * left + f * right
+        offset = (1 - f) * mean_left + f * mean_right
+    context = _bound_core(emu).prepare_context
+
+    def apply(labels):
+        c, _ = context(labels)
+        if bounds is None:
+            y = jnp.einsum("br,rqc->bqc", c, weights) + offset
+        else:
+            ten = jnp.float32(10)
+            a = jnp.einsum("br,rqc->bqc", c, left) + mean_left
+            b = jnp.einsum("br,rqc->bqc", c, right) + mean_right
+            y = _normalize_leaf(jnp.log10((1 - f) * ten**a + f * ten**b), *bounds)
+        y = jnp.where(valid, y, jnp.nan)
+        return y[..., 0] if channels == 1 else y
+
+    return apply
+
+
+def _check(emu):
+    if emu.cfg.model.name != "experimental/spectral_basis_mlp" or emu.graphdef is None:
+        raise ValueError(
+            "Load or initialize an experimental/spectral_basis_mlp emulator first"
+        )
+    return True
+
+
+def _bound_core(emu):
+    _check(emu)
+    state = nnx.merge_state(emu.params, emu.model_state)
+    return nnx.call((emu.graphdef, state)).core_model
